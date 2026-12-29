@@ -463,8 +463,12 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--parallel-head-loss-type",
         type=str,
-        choices=["borzoi", "huber", "poisson_dist", "hybrid"],
-        default="hybrid",
+        choices=[
+            "huberkl","huberBinnedkl", "huberBinnedCe",
+            "l1kl","l1Binnedkl", "l1BinnedCe",
+            "Poissonkl","PoissonBinnedkl", "PoissonBinnedCe",
+        ],
+        default="huberkl",
         help="Loss type to use for parallel heads.",
     )
 
@@ -737,8 +741,8 @@ def train(args: argparse.Namespace) -> nl.Trainer:
     if args.parallel_heads:
         model_transform = ParallelHeadTransform(
             dna_loss_weight=1.0,
-            rna_loss_weight=0.5,
-            pep_loss_weight=0.5,
+            rna_loss_weight=1.0,
+            pep_loss_weight=1.0,
             parallel_dna=args.parallel_dna_head,
             parallel_rna=args.parallel_rna_seq_head,
             parallel_pep=args.parallel_pep_map_head,

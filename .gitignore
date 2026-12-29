@@ -207,3 +207,6 @@ checkpoints/
 
 # Hydra outputs
 outputs/
+
+# Local git worktrees
+/.worktree/
