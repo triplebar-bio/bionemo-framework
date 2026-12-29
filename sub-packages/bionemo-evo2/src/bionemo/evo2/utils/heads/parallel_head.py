@@ -30,8 +30,116 @@ from nemo.collections.llm.gpt.model.megatron.hyena.hyena_utils import (
 from nemo.lightning.io.mixin import IOMixin
 from nemo.utils import logging
 
-from ..loss.rnaseq_head import BorzoiLoss, HuberLoss, HybridLoss, PoissonWithDistributionLoss
+from ..loss.rnaseq_head import (
+    HuberBinnedCrossEntropyLoss,
+    HuberBinnedKldivergenceLoss,
+    HuberKldivergenceLoss,
+    PoissonBinnedCrossEntropyLoss,
+    PoissonBinnedKldivergenceLoss,
+    PoissonKlDistributionLoss,
+    l1BinnedCrossEntropyLoss,
+    l1BinnedKldivergenceLoss,
+    l1KldivergenceLoss,
+)
 from .debug import debug_heads
+
+
+def bin_and_broadcast(
+    tensor: torch.Tensor,
+    bin_size: int = 8,
+    aggregation: str = "median"
+) -> torch.Tensor:
+    """Bin tensor and broadcast back to original dimension.
+
+    This allows per-token loss computation while benefiting from binning:
+    - Bins positions together (reduces noise)
+    - Broadcasts binned values back (keeps original shape)
+    - Each position in a bin gets the same value
+
+    Args:
+        tensor: [batch, seq_len] input tensor
+        bin_size: Size of bins (e.g., 8)
+        aggregation: "mean" or "median"
+
+    Returns:
+        broadcast_tensor: [batch, seq_len] with binned values broadcast
+    """
+    batch_size, seq_len = tensor.shape
+
+    # Calculate number of complete bins
+    num_bins = seq_len // bin_size
+    trim_len = num_bins * bin_size
+
+    # Split into complete and remainder
+    tensor_complete = tensor[:, :trim_len]
+    tensor_remainder = tensor[:, trim_len:] if trim_len < seq_len else None
+
+    # Reshape into bins: [batch, num_bins, bin_size]
+    tensor_bins = tensor_complete.reshape(batch_size, num_bins, bin_size)
+
+    # Aggregate within bins: [batch, num_bins]
+    if aggregation == "mean":
+        binned = tensor_bins.mean(dim=2, keepdim=True)  # [batch, num_bins, 1]
+    elif aggregation == "median":
+        binned = tensor_bins.median(dim=2, keepdim=True)[0]  # [batch, num_bins, 1]
+    else:
+        raise ValueError(f"Unknown aggregation: {aggregation}")
+
+    # ✅ BROADCAST back to bin_size: [batch, num_bins, bin_size]
+    broadcast = binned.expand(-1, -1, bin_size)
+
+    # Flatten back to sequence: [batch, trim_len]
+    broadcast_complete = broadcast.reshape(batch_size, trim_len)
+
+    # Handle remainder (if sequence not divisible by bin_size)
+    if tensor_remainder is not None:
+        # For remainder, just use original values (or could aggregate separately)
+        broadcast_tensor = torch.cat([broadcast_complete, tensor_remainder], dim=1)
+    else:
+        broadcast_tensor = broadcast_complete
+
+    return broadcast_tensor
+
+
+class LogSpaceScaler:
+    """Simple log-space transformation for counts.
+
+    Standard in RNA-seq analysis (DESeq2, edgeR, etc.)
+    """
+
+    def __init__(self, pseudocount: float = 1.0):
+        """Initialize scaler.
+
+        Args:
+            pseudocount: Value to add before log (handles zeros)
+                Common choices: 1.0, 0.5, or track_mean/1000
+        """
+        self.pseudocount = pseudocount
+
+    def scale_targets(self, targets: torch.Tensor) -> torch.Tensor:
+        """Transform to log space.
+
+        Args:
+            targets: Raw counts [batch, seq_len]
+
+        Returns:
+            log_targets: log(counts + pseudocount)
+        """
+        # Use logarithm 2 for interpretability (log2 fold changes common in genomics)
+        return torch.log2(targets + self.pseudocount)
+
+    def unscale_predictions(self, log_predictions: torch.Tensor) -> torch.Tensor:
+        """Transform back to count space.
+
+        Args:
+            log_predictions: Predictions in log space
+
+        Returns:
+            predictions: exp(log_pred) - pseudocount
+        """
+        # Use logarithm 2 for interpretability (log2 fold changes common in genomics)
+        return torch.clamp(torch.exp2(log_predictions) - self.pseudocount, min=0.0)
+
 
 
 class BioSignalHead(nn.Module):
@@ -51,6 +159,8 @@ class BioSignalHead(nn.Module):
         config: Optional[HyenaConfig] = None,
         init_method: Optional[Callable] = None,
         input_is_parallel: bool = False,
+        bin_and_broadcast: bool = False,
+        per_position_scaling: bool = True,
     ):
         """Initializes the RNA-seq prediction head.
 
@@ -70,6 +180,8 @@ class BioSignalHead(nn.Module):
         self.intermediate_size = intermediate_size
         self.num_layers = num_layers
         self.use_batch_norm = use_batch_norm
+        self.bin_and_broadcast = bin_and_broadcast
+        self.per_position_scaling = per_position_scaling
 
         # Build MLP layers
         self.layers = nn.ModuleList()
@@ -139,7 +251,11 @@ class BioSignalHead(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
         # Output transformation (prevent collapse)
-        self.output_scale_raw = nn.Parameter(torch.zeros(1))
+        if self.per_position_scaling:
+            # Additional 1x1 conv to predict log-scale per position
+            self.scale_head = nn.Conv1d(intermediate_size, 1, kernel_size=1)
+        else:
+            self.output_scale_raw = nn.Parameter(torch.zeros(1))
 
         # Initialize weights
         self._reinit_weights()
@@ -198,12 +314,42 @@ class BioSignalHead(nn.Module):
         output, _ = self.layers[-1](x)
 
         # Ensure positivity
-        output = F.elu(output, alpha=0.9) + 1.0
+        output = F.elu(output, alpha=0.9) + 0.95  # Small offset to avoid zero
 
         # Apply learnable scaling (with collapse prevention)
-        output_scale = torch.exp(self.output_scale_raw).clamp(min=0.05, max=500.0)
+        if self.per_position_scaling:
+            # Predict log-scale per position
+            if seq_first:
+                # [seq, batch, hidden] -> [batch, hidden, seq]
+                scale_input = x.permute(1, 2, 0)
+            else:
+                # [batch, seq, hidden] -> [batch, hidden, seq]
+                scale_input = x.transpose(1, 2)
+
+            # Predict log-scale
+            output_scale_raw = self.scale_head(scale_input)  # [batch, 1, seq]
+
+            # Restore format
+            if seq_first:
+                # [batch, 1, seq] -> [seq, batch, 1]
+                output_scale_raw = output_scale_raw.permute(2, 0, 1)
+            else:
+                # [batch, 1, seq] -> [batch, seq, 1]
+                output_scale_raw = output_scale_raw.transpose(1, 2)
+
+            # Exponentiate and clamp to reasonable range expected of logged expression values
+            output_scale = torch.exp(output_scale_raw).clamp(min=0.001, max=20.0) # [seq, batch, 1] or [batch, seq, 1]
+        else:
+            output_scale = torch.exp(self.output_scale_raw).clamp(min=0.001, max=20.0)
 
         output = output * output_scale
+
+        # If bin and broadcast is enabled, apply here (not included in this version)
+        if self.bin_and_broadcast:
+            output = bin_and_broadcast(
+                output,
+                aggregation="mean"
+            )
 
         return output, None
 
@@ -220,6 +366,13 @@ class BioSignalHead(nn.Module):
                     nn.init.zeros_(layer.bias)  # type: ignore
                 else:
                     nn.init.constant_(layer.bias, 0.1)  # type: ignore
+
+        # Output transformation initialization
+        if self.per_position_scaling:
+            # Initialize to predict scale ~ 1.0 (log(1) = 0)
+            nn.init.xavier_uniform_(self.scale_head.weight, gain=0.01) # type: ignore
+            nn.init.constant_(self.scale_head.bias, 0.05)  # exp(0.05) = 1.05 # type: ignore
+
         logging.info(
             f"✅ Initialized {len(self.layers)}-layer BioSignalHead "
             f"{'with' if self.use_batch_norm else 'without'} batch norm"
@@ -280,7 +433,12 @@ class ParallelHeadTransform(IOMixin):
         parallel_rna: bool = True,
         parallel_pep: bool = False,
         predict: bool = False,
-        loss_type: Literal["borzoi", "huber", "poisson_dist", "hybrid"] = "hybrid",
+        loss_type: Literal[
+            "huberkl","huberBinnedkl", "huberBinnedCe",
+            "l1kl","l1Binnedkl", "l1BinnedCe",
+            "Poissonkl","PoissonBinnedkl", "PoissonBinnedCe",
+        ] = "huberkl",
+        log_space: bool = True,
         **kwargs,
     ):
         """Initializes the ParallelHeadTransform with specified loss weights and toggles.
@@ -304,28 +462,58 @@ class ParallelHeadTransform(IOMixin):
         self.parallel_rna = parallel_rna
         self.parallel_pep = parallel_pep
         self.predict = predict
+        self.log_space = log_space
+
+        # Initialize log-space scaler if enabled
+        if self.log_space:
+            self.scaler = LogSpaceScaler()
 
         # Setup custom loss functions if rna or pep parallelism is enabled
         if self.parallel_rna:
             # Use loss based on user selection
-            if loss_type == "borzoi":
-                self.rna_loss_fn = BorzoiLoss(**kwargs)
-            elif loss_type == "huber":
-                self.rna_loss_fn = HuberLoss(**kwargs)
-            elif loss_type == "poisson_dist":
-                self.rna_loss_fn = PoissonWithDistributionLoss(**kwargs)
+            if loss_type == "huberkl":
+                self.rna_loss_fn = HuberKldivergenceLoss(**kwargs)
+            elif loss_type == "huberBinnedkl":
+                self.rna_loss_fn = HuberBinnedKldivergenceLoss(**kwargs)
+            elif loss_type == "huberBinnedCe":
+                self.rna_loss_fn = HuberBinnedCrossEntropyLoss(**kwargs)
+            elif loss_type == "Poissonkl":
+                self.rna_loss_fn = PoissonKlDistributionLoss(**kwargs)
+            elif loss_type == "PoissonBinnedkl":
+                self.rna_loss_fn = PoissonBinnedKldivergenceLoss(**kwargs)
+            elif loss_type == "PoissonBinnedCe":
+                self.rna_loss_fn = PoissonBinnedCrossEntropyLoss(**kwargs)
+            elif loss_type == "l1kl":
+                self.rna_loss_fn = l1KldivergenceLoss(**kwargs)
+            elif loss_type == "l1Binnedkl":
+                self.rna_loss_fn = l1BinnedKldivergenceLoss(**kwargs)
+            elif loss_type == "l1BinnedCe":
+                self.rna_loss_fn = l1BinnedCrossEntropyLoss(**kwargs)
             else:
-                self.rna_loss_fn = HybridLoss(**kwargs)
+                raise ValueError(f"Unsupported loss_type for RNA head: {loss_type}")
         if self.parallel_pep:
             # Use loss based on user selection
-            if loss_type == "borzoi":
-                self.pep_loss_fn = BorzoiLoss(**kwargs)
-            elif loss_type == "huber":
-                self.pep_loss_fn = HuberLoss(**kwargs)
-            elif loss_type == "poisson_dist":
-                self.pep_loss_fn = PoissonWithDistributionLoss(**kwargs)
+            if loss_type == "huberkl":
+                self.pep_loss_fn = HuberKldivergenceLoss(**kwargs)
+            elif loss_type == "huberBinnedkl":
+                self.pep_loss_fn = HuberBinnedKldivergenceLoss(**kwargs)
+            elif loss_type == "huberBinnedCe":
+                self.pep_loss_fn = HuberBinnedCrossEntropyLoss(**kwargs)
+            elif loss_type == "Poissonkl":
+                self.pep_loss_fn = PoissonKlDistributionLoss(**kwargs)
+            elif loss_type == "PoissonBinnedkl":
+                self.pep_loss_fn = PoissonBinnedKldivergenceLoss(**kwargs)
+            elif loss_type == "PoissonBinnedCe":
+                self.pep_loss_fn = PoissonBinnedCrossEntropyLoss(**kwargs)
+            elif loss_type == "l1kl":
+                self.pep_loss_fn = l1KldivergenceLoss(**kwargs)
+            elif loss_type == "l1Binnedkl":
+                self.pep_loss_fn = l1BinnedKldivergenceLoss(**kwargs)
+            elif loss_type == "l1BinnedCe":
+                self.pep_loss_fn = l1BinnedCrossEntropyLoss(**kwargs)
             else:
-                self.pep_loss_fn = HybridLoss(**kwargs)
+                raise ValueError(f"Unsupported loss_type for PEP head: {loss_type}")
+
         # Log model transform initialization
         logging.info(f"🚀 Parallel Head Transform Initialized with loss type: {loss_type}")
 
@@ -380,7 +568,7 @@ class ParallelHeadTransform(IOMixin):
             # Create RowParallelLinear for RNA-seq head because output is small
             core_model.rna_seq_head = BioSignalHead(
                 hidden_size=config.hidden_size,
-                intermediate_size=config.hidden_size * 4,
+                intermediate_size=config.hidden_size // 2,
                 config=config,
                 init_method=config.init_method,
                 input_is_parallel=input_is_parallel,
@@ -391,7 +579,7 @@ class ParallelHeadTransform(IOMixin):
             # Create RowParallelLinear for pep map head because output is small
             core_model.pep_map_head = BioSignalHead(
                 hidden_size=config.hidden_size,
-                intermediate_size=config.hidden_size * 4,
+                intermediate_size=config.hidden_size // 2,
                 config=config,
                 init_method=config.init_method,
                 input_is_parallel=input_is_parallel,
@@ -717,7 +905,7 @@ class ParallelHeadTransform(IOMixin):
                 dna_loss = loss.detach().mean()
                 total_loss = loss if total_loss is None else total_loss + loss
 
-            # RNA-Seq Loss (Borzoi Loss)
+            # RNA-Seq Loss
             if target_model.parallel_rna and rna_seq_logits is not None and rna_seq_targets is not None:
                 # Ensure matching dtypes
                 rna_seq_targets = rna_seq_targets.to(dtype=rna_seq_logits.dtype)
@@ -730,6 +918,12 @@ class ParallelHeadTransform(IOMixin):
                     ):
                         rna_seq_logits = rna_seq_logits.transpose(0, 1)
 
+
+                # ✅ APPLY LOG-SPACE TRANSFORMATION (if enabled)
+                rna_seq_targets = (
+                    self.scaler.scale_targets(rna_seq_targets) if self.log_space else rna_seq_targets
+                )
+
                 # Compute Borzoi loss
                 rna_seq_loss = self.rna_loss_fn.compute(
                     predictions=rna_seq_logits, targets=rna_seq_targets, mask=rna_mask
@@ -740,7 +934,7 @@ class ParallelHeadTransform(IOMixin):
                 rna_loss = rna_seq_loss.detach().mean()
                 total_loss = rna_seq_loss if total_loss is None else total_loss + rna_seq_loss
 
-            # PEP-MAP Loss (Borzoi Loss)
+            # PEP-MAP Loss
             if target_model.parallel_pep and pep_map_logits is not None and pep_map_targets is not None:
                 # Ensure matching dtypes
                 pep_map_targets = pep_map_targets.to(dtype=pep_map_logits.dtype)

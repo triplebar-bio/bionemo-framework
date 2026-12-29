@@ -168,10 +168,22 @@ You will have to run the full `git submodule update --init --recursive` command 
 With a locally cloned repository and initialized submodules, build the BioNeMo container using:
 
 ```bash
-docker buildx build . -t my-container-tag
+docker buildx build . -t bionemo:nightly --ulimit nofile=65535:65535
 ```
 
 If you see an error message like `No file descriptors available (os error 24)`, add the option `--ulimit nofile=65535:65535` to the docker build command.
+
+
+```bash
+docker run -dt \
+  --gpus all \
+  --shm-size=128g \
+  --ipc=host \
+  -v "$(pwd):/workspace" \
+  -v /var/home/dna/Datasets/:/datasets \
+  --name bionemo \
+  bionemo:nightly
+```
 
 #### VSCode Devcontainer for Interactive Debugging
 
